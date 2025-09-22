@@ -1,0 +1,23 @@
+# Required: LUKS encryption passphrase  
+luks_passphrase: "1234567"
+
+# Required: Hostname for installed system
+hostname: "my-host-machine"
+
+# Required: SSH public key (single line)
+pubkey: "ssh-ed25519 AA... a@b.com"
+
+# Required: SSH password for installer session
+installer_password: "7654321"
+
+# Required: Debian APT mirror URL
+mirror_url: "http://mirrors.tuna.tsinghua.edu.cn/debian"
+
+# Required: SSH port for initramfs dropbear unlock
+dropbear_port: 2222
+
+# Required: DNS servers for installed system (space-separated)
+dns: "119.29.29.29 223.5.5.5"
+
+# Required: Hashed root password (generate with: openssl passwd -6)
+root_password_hash: "$6$JJ..$KK..$."
