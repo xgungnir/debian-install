@@ -54,19 +54,21 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null installer@<SERVE
 - On subsequent boots of the freshly installed system, unlock LUKS remotely via your SSH key on the configured port (`dropbear_port` in YAML). User is `root`.
 ```bash
 ssh -p <DROPBEAR_PORT> -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@<SERVER_IPV4>
-# then run:
+# Or run below if you disabled password login
+# ssh -i <YOUR_PRIVATE_KEY_PATH> -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p <DROPBEAR_PORT> root@<SERVER_IPV4>
+
+# then run below and enter your LUKS passphrase:
 cryptroot-unlock
-# enter the LUKS passphrase
 ```
 - After unlocking, the system continues booting to full userspace.
 
 4) Normal login (after boot completes)
-- Use your SSH public key (installed to `/root/.ssh/authorized_keys`) for SSH default or the configured root password hash.
+- Use your SSH public key (installed to `/root/.ssh/authorized_keys`) for SSH auth or the configured root password hash.
 ```bash
-ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@<SERVER_IPV4>
+# Private key auth
+ssh -i <YOUR_PRIVATE_KEY_PATH> -o IdentitiesOnly=yes root@<SERVER_IPV4>
+# Password login
+ssh root@<SERVER_IPV4>
 ```
-
----
-
 Tips:
 - If your provider changes networking on reboot, you may need to adjust firewall/security‑group rules to allow SSH to port 22 (installer) and your `dropbear_port` (early boot).
