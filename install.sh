@@ -303,7 +303,7 @@ detect_system() {
 
   IP4_CIDR="$(ip -4 addr show dev "$IFACE" | awk '/inet /{print $2; exit}')"
   GW4="$(ip -4 route show default 2>/dev/null | awk '/default/{print $3; exit}')"
-  IP4_ADDR="${IP4_CIDR%/*:-}"
+  IP4_ADDR="${IP4_CIDR%/*}"
   IP4_PREFIX="${IP4_CIDR#*/}"
   IP4_MASK="$(cidr_to_netmask "${IP4_CIDR:-0/0}")"
 
@@ -463,7 +463,7 @@ generate_preseed() {
   info "Mirror parsed as: protocol=$proto, host=$host, path=$path"
 
   local IP6_AUTOCONF="true"
-  IP6_ADDR="${IP6_CIDR%/*:-}"
+  IP6_ADDR="${IP6_CIDR%/*}"
   local IP6_PREFIX
   IP6_PREFIX="${IP6_CIDR#*/}"
   
