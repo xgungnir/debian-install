@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # =============================================================
-# Debian 12 LUKS+LVM (ext4 root) installer (BIOS/Legacy)
+# Debian 12 LUKS+LVM (ext4 root) installer (BIOS/Legacy + UEFI)
 # Refactor: modular functions following install-new.sh structure
 # Preserves all behavior of the original script
 # Usage: install.sh <yaml_config_file>
@@ -133,6 +133,26 @@ validate_config() {
   fi
 }
 
+check_and_select_mirror() {
+  local selected="${MIRROR_URL%/}"
+  local release_url="${selected}/dists/bookworm/Release"
+
+  info "Checking Debian mirror availability: $release_url"
+  if curl -fsS --max-time 15 --max-redirs 0 "$release_url" >/dev/null 2>&1; then
+    info "Mirror check passed: $selected"
+    MIRROR_URL="$selected"
+    export MIRROR_URL
+    return 0
+  fi
+
+  warn "Mirror check failed for: $selected"
+  warn "Mirror fallback is disabled by default."
+  error "Configured mirror is unreachable from current host."
+  error "Configured: $release_url"
+  error "Please update mirror_url in $CONFIG_FILE and retry."
+  exit 1
+}
+
 mask_value() {
   local val="$1"
   local len=${#val}
@@ -141,6 +161,10 @@ mask_value() {
   else
     printf "%s***" "${val:0:2}"
   fi
+}
+
+escape_sed_replacement() {
+  printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'
 }
 
 display_config_summary() {
@@ -167,6 +191,9 @@ display_config_summary() {
 PRESEED_PATH="/boot/preseed.cfg"
 AUTHKEYS_PATH="/boot/authorized_keys"
 GRUB_LABEL="Debian 12 LUKS+LVM (ext4 root) installer (netboot)"
+
+# Host boot mode (detected in check_requirements)
+HOST_UEFI="false"
 
 # Will be populated during detection
 ROOT_SRC=""
@@ -235,13 +262,63 @@ check_requirements() {
   fi
 
   if [[ -d /sys/firmware/efi ]]; then
-    error "This host is booted in UEFI mode. This script is BIOS/legacy-only."
-    exit 1
+    HOST_UEFI="true"
+    info "UEFI boot detected"
+  else
+    HOST_UEFI="false"
+    info "BIOS/legacy boot detected"
   fi
 
-  info "Installing required packages..."
-  apt update
-  apt install -y curl util-linux iproute2 grub-pc gawk gzip cpio yq
+  local required_cmds=(
+    curl findmnt lsblk blkid ip gawk gzip cpio yq
+    update-grub grub-reboot grub-editenv
+  )
+  local missing_pkgs=()
+  local cmd
+
+  add_pkg_unique() {
+    local pkg="$1"
+    local existing
+    for existing in "${missing_pkgs[@]}"; do
+      [[ "$existing" == "$pkg" ]] && return 0
+    done
+    missing_pkgs+=("$pkg")
+  }
+
+  for cmd in "${required_cmds[@]}"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      case "$cmd" in
+        curl) add_pkg_unique curl ;;
+        findmnt|lsblk|blkid) add_pkg_unique util-linux ;;
+        ip) add_pkg_unique iproute2 ;;
+        gawk) add_pkg_unique gawk ;;
+        gzip) add_pkg_unique gzip ;;
+        cpio) add_pkg_unique cpio ;;
+        yq) add_pkg_unique yq ;;
+        update-grub|grub-reboot|grub-editenv) add_pkg_unique grub2-common ;;
+      esac
+    fi
+  done
+
+  if [[ ${#missing_pkgs[@]} -eq 0 ]]; then
+    info "All required tools are already installed; skipping apt operations"
+    return
+  fi
+
+  info "Installing missing packages only (non-interactive): ${missing_pkgs[*]}"
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none apt-get update
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none \
+    apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+
+  local still_missing=()
+  for cmd in "${required_cmds[@]}"; do
+    command -v "$cmd" >/dev/null 2>&1 || still_missing+=("$cmd")
+  done
+  if [[ ${#still_missing[@]} -gt 0 ]]; then
+    error "Missing required commands after package installation: ${still_missing[*]}"
+    error "Please install them manually and rerun the script."
+    exit 1
+  fi
 }
 
 # -----------------------------
@@ -429,22 +506,22 @@ prepare_boot_paths() {
 
 download_netboot_files() {
   local NETBOOT_BASE
-  NETBOOT_BASE="http://mirrors.tuna.tsinghua.edu.cn/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64"
+  NETBOOT_BASE="${MIRROR_URL%/}/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64"
   local KERNEL_URL
   local INITRD_URL
   KERNEL_URL="${NETBOOT_BASE}/linux"
   INITRD_URL="${NETBOOT_BASE}/initrd.gz"
 
-  info "Downloading official Debian netboot files..."
+  info "Downloading official Debian netboot files from configured mirror_url..."
   if [[ ! -f "$KERNEL_LOCAL" ]]; then
     info "Downloading kernel from $KERNEL_URL ..."
-    curl -fL "$KERNEL_URL" -o "$KERNEL_LOCAL"
+    curl -fS --max-redirs 0 "$KERNEL_URL" -o "$KERNEL_LOCAL"
     info "Kernel downloaded to $KERNEL_LOCAL"
   else
     info "Kernel already exists: $KERNEL_LOCAL"
   fi
   info "Downloading initrd from $INITRD_URL ..."
-  curl -fL "$INITRD_URL" -o "$INITRD_ORIGINAL"
+  curl -fS --max-redirs 0 "$INITRD_URL" -o "$INITRD_ORIGINAL"
   info "Original initrd downloaded to $INITRD_ORIGINAL"
 }
 
@@ -454,11 +531,13 @@ download_netboot_files() {
 generate_preseed() {
   # Parse mirror URL
   local proto rest host path
+  local disk_basename
   proto="$(awk -F '://' '{print $1}' <<<"$MIRROR_URL")"
   rest="$(awk -F '://' '{print $2}' <<<"$MIRROR_URL")"
   host="$(cut -d/ -f1 <<<"$rest")"
   path="/$(cut -d/ -f2- <<<"$rest")"
   [[ "$path" == "/" ]] && path="/debian"
+  disk_basename="${DISK##*/}"
 
   info "Mirror parsed as: protocol=$proto, host=$host, path=$path"
 
@@ -483,6 +562,54 @@ generate_preseed() {
     KERNEL_IP_STATIC="ip=${IP4_ADDR}::${GW4}:${IP4_MASK}:${NEW_HOSTNAME}:eth0:off"
   fi
 
+  # partman-efi/non_efi_system is debconf key for "Force UEFI installation?"
+  # Per official partman-efi source (salsa.debian.org/installer-team/partman-efi):
+  #   true  = force UEFI install (answer "yes" to the prompt)
+  #   false = do not force    (answer "no"  to the prompt)
+  # This question is ONLY presented when the installer boots in UEFI firmware mode
+  # AND it detects pre-existing BIOS-compat OS installations. It is never evaluated
+  # when the installer boots in legacy BIOS mode, so the value is irrelevant for BIOS.
+  # For UEFI installs we set true to force UEFI mode unconditionally.
+  local FORCE_UEFI_INSTALL="false"
+  local GRUB_BOOTDEV="${DISK}"
+  local BOOTLOADER_PACKAGE="grub-pc"
+  local ANNA_MODULES="network-console cdebconf-text-udeb cdebconf-text-entropy ca-certificates-udeb haveged-udeb partman-base partman-basicfilesystems partman-ext3 partman-lvm lvm2-udeb partman-crypto partman-crypto-dm crypto-dm-modules crypto-modules dm-crypt-module partman-auto partman-auto-lvm partman-auto-crypto"
+  local PARTMAN_CHOOSE_RECIPE_DIRECTIVE="d-i partman-auto/choose_recipe select atomic"
+  local PARTMAN_EXPERT_RECIPE_DIRECTIVE=""
+  # partman/early_command: set debconf keys, start haveged, AND do full disk
+  # cleanup with proper LVM/DM teardown. This is the authoritative cleanup —
+  # tools like wipefs, parted, partprobe, vgchange, dmsetup, cryptsetup are
+  # all available here (loaded via anna/choose_modules). The critical sequence:
+  #   1. swapoff + vgchange -an + dmsetup remove + cryptsetup close
+  #      (frees partitions so blockdev --rereadpt won't return EBUSY)
+  #   2. wipefs + dd zero on each partition (destroy LUKS/LVM/fs signatures)
+  #   3. wipefs + dd zero on disk (destroy GPT/MBR headers)
+  #   4. parted mklabel gpt (create fresh empty GPT)
+  #   5. partprobe + blockdev --rereadpt (force kernel to drop old partition table)
+  #   6. udevadm settle (wait for stable device state)
+  # preseed/early_command does a best-effort dd-zeroing pass beforehand, but
+  # has only busybox tools so can't do the full cleanup.
+  local PARTMAN_EARLY_COMMAND_DIRECTIVE='d-i partman/early_command string debconf-set partman-auto/init_automatically_partition use_device; debconf-set partman-auto/select_disk "'"${DISK}"'"; debconf-set partman-auto/disk "'"${DISK}"'"; anna-install haveged-udeb >/dev/null 2>&1 || true; if command -v haveged >/dev/null 2>&1; then killall haveged >/dev/null 2>&1 || true; haveged -w 1024 >/var/log/haveged.log 2>&1 || true; fi; if [ ! -e /var/run/reinstall-debian-targetdir-helper.pid ]; then ( while :; do if [ -d /target ]; then mkdir -p /target/tmp /target/var/cache/apt/archives /target/var/lib/apt/lists/partial /target/var/lib/apt/lists/auxfiles; chmod 1777 /target/tmp 2>/dev/null || true; fi; sleep 1; done ) >/dev/null 2>&1 & echo $! >/var/run/reinstall-debian-targetdir-helper.pid; fi; disk="'"${DISK}"'"; if [ -b "$disk" ]; then echo "[d-i] partman/early_command: disk cleanup on $disk" > /dev/tty0 2>/dev/null || true; swapoff -a 2>/dev/null || true; vgchange -an 2>/dev/null || true; for dm in /dev/mapper/*; do [ "$dm" = "/dev/mapper/control" ] && continue; [ -e "$dm" ] || continue; dmsetup remove --force "$(basename "$dm")" 2>/dev/null || true; done; for dm in /dev/mapper/*; do [ "$dm" = "/dev/mapper/control" ] && continue; [ -e "$dm" ] || continue; cryptsetup close "$(basename "$dm")" 2>/dev/null || true; done; for part in "${disk}"[0-9]*; do [ -b "$part" ] || continue; wipefs -a -f "$part" 2>/dev/null || true; dd if=/dev/zero of="$part" bs=1M count=8 2>/dev/null || true; done; sectors=$(cat "/sys/class/block/'"${DISK##*/}"'/size" 2>/dev/null || echo 0); if [ "${sectors:-0}" -gt 4096 ] 2>/dev/null; then dd if=/dev/zero of="$disk" bs=512 count=4096 conv=fsync 2>/dev/null || true; dd if=/dev/zero of="$disk" bs=512 seek=$((sectors - 4096)) count=4096 conv=fsync 2>/dev/null || true; fi; wipefs -a -f "$disk" 2>/dev/null || true; parted -s "$disk" mklabel gpt 2>/dev/null || true; partprobe "$disk" 2>/dev/null || true; blockdev --rereadpt "$disk" 2>/dev/null || true; udevadm settle 2>/dev/null || true; echo "[d-i] partman/early_command: disk cleanup done" > /dev/tty0 2>/dev/null || true; fi'
+  local GRUB_WITH_OTHER_OS_DIRECTIVE=""
+  local APPLY_BOOTSTRAP_BASE_WORKAROUND="true"
+  if [[ "${HOST_UEFI}" == "true" ]]; then
+    FORCE_UEFI_INSTALL="true"
+    GRUB_BOOTDEV="default"
+    BOOTLOADER_PACKAGE="grub-efi-amd64"
+    ANNA_MODULES="network-console cdebconf-text-udeb cdebconf-text-entropy ca-certificates-udeb haveged-udeb partman-base partman-basicfilesystems partman-ext3 partman-lvm lvm2-udeb partman-crypto partman-crypto-dm crypto-dm-modules crypto-modules dm-crypt-module partman-auto partman-auto-lvm partman-auto-crypto partman-efi"
+    GRUB_WITH_OTHER_OS_DIRECTIVE="d-i grub-installer/with_other_os boolean true\nd-i grub-installer/with_other_os seen true"
+    # On current Debian Installer builds, guided encrypted LVM under UEFI can
+    # create the required ESP automatically when GPT + partman-efi settings are
+    # preseeded. Keep the stock 'atomic' recipe here to avoid custom UEFI crypto
+    # recipes that can wedge partman while probing dm-crypt/LVM devices.
+    # Keep the bootstrap-base fstab backup workaround enabled as well: on this
+    # VPS the stock helper can still derail debootstrap during base-system
+    # installation after partitioning has already succeeded.
+    # Disk cleanup uses a two-phase approach:
+    # 1. preseed/early_command: dd-zeros disk/partition headers (busybox only)
+    # 2. partman/early_command: full LVM/DM teardown + wipefs + parted + partprobe
+  fi
+
   cat > "$PRESEED_PATH" <<'EOF_PRESEED'
 ### Locale & keyboard
 d-i debian-installer/locale string en_US.UTF-8
@@ -503,13 +630,9 @@ d-i netcfg/get_domain string
 d-i hw-detect/load_firmware boolean false
 
 ### Load required modules
-d-i anna/choose_modules string \
-  network-console cdebconf-text-udeb ca-certificates-udeb \
-  partman-base partman-basicfilesystems partman-ext3 \
-  partman-auto partman-auto-lvm partman-auto-crypto \
-  partman-crypto partman-crypto-dm crypto-dm-modules \
-  partman-lvm lvm2-udeb \
-  crypto-modules dm-crypt-module
+# crypto modules are listed before partman-auto-crypto intentionally:
+# partman-auto-crypto depends on partman-crypto being initialized first.
+d-i anna/choose_modules string __ANNA_MODULES__
 
 ### Mirrors
 d-i mirror/country string manual
@@ -520,6 +643,13 @@ d-i mirror/http/proxy string
 d-i mirror/suite string bookworm
 
 ### Partitioning
+# Force guided partitioning to use the whole selected disk.
+# Without this, partman can keep inspecting tiny leftover free-space gaps from
+# the existing GPT layout instead of switching to the destructive whole-disk
+# flow, which matches the repeated autopartition-crypto loops seen in logs.
+d-i partman-auto/init_automatically_partition select use_device
+d-i partman-auto/select_disk select __DISK__
+
 # Disk selection
 d-i partman-auto/disk string __DISK__
 
@@ -528,9 +658,14 @@ d-i partman-auto/method string crypto
 d-i partman-crypto/passphrase password __LUKS_PASSPHRASE__
 d-i partman-crypto/passphrase-again password __LUKS_PASSPHRASE__
 d-i partman-crypto/weak_passphrase boolean true
+d-i partman-crypto/device_remove_crypto boolean true
+d-i partman-crypto/confirm boolean true
 
-# BIOS-only: treat system as non-EFI and force GPT label
-d-i partman-efi/non_efi_system boolean true
+# partman-efi/non_efi_system = "Force UEFI installation?"
+# Only evaluated when installer runs in UEFI firmware mode AND detects a pre-existing
+# BIOS-compat OS. In that scenario: true = force UEFI, false = keep BIOS-compat option.
+# When the installer runs in legacy BIOS mode this key is never triggered (value is moot).
+d-i partman-efi/non_efi_system boolean __FORCE_UEFI_INSTALL__
 d-i partman-partitioning/choose_label select gpt
 d-i partman-partitioning/default_label string gpt
 
@@ -547,15 +682,33 @@ d-i partman-auto-lvm/new_vg_name string vg0
 d-i partman-auto-lvm/guided_size string max
 d-i partman-lvm/confirm boolean true
 d-i partman-lvm/confirm_nooverwrite boolean true
-d-i partman-auto/choose_recipe select atomic
+__PARTMAN_CHOOSE_RECIPE_DIRECTIVE__
+__PARTMAN_EXPERT_RECIPE_DIRECTIVE__
+__PARTMAN_EARLY_COMMAND_DIRECTIVE__
 
 # Mount by UUID for stability
 d-i partman/mount_style select uuid
 
 ### Base system
+# NOTE on debootstrap + cryptsetup interaction:
+# The kernel postinst triggers update-initramfs during base-installer. At that
+# point cryptsetup-initramfs is not yet installed, so it logs warnings about
+# missing crypto hooks. This is HARMLESS — the installer auto-continues, and
+# our late_command runs update-initramfs -u again after all packages are in place.
+# Do NOT use base-installer/includes for cryptsetup/lvm2:
+#   - cryptsetup deps conflict with base packages during debootstrap extraction
+#     (tar: "File exists" → dpkg breaks → fatal debootstrap error)
+#   - lvm2 postinst scans VGs in chroot → "Volume group vda not found" → exit 1
+# Auto-accept unclean target if debootstrap retries (avoids blocking prompt)
+# Also patch debootstrap to stop using apt's partial/ download path inside d-i.
+# On this VPS, the first bootstrap pass can lose those partial-path downloads,
+# producing the harmless but annoying "Install the base system" failure dialog.
+d-i base-installer/use_unclean_target boolean true
 tasksel tasksel/first multiselect standard
-d-i pkgsel/include string openssh-server chrony dropbear-initramfs ca-certificates cryptsetup cryptsetup-initramfs lvm2
+d-i pkgsel/include string openssh-server chrony dropbear-initramfs ca-certificates cryptsetup cryptsetup-initramfs lvm2 __BOOTLOADER_PACKAGE__
 d-i pkgsel/upgrade select none
+apt-listchanges apt-listchanges/frontend select none
+apt-listchanges apt-listchanges/frontend seen true
 popularity-contest popularity-contest/participate boolean false
 
 ### Users
@@ -565,7 +718,11 @@ d-i passwd/make-user boolean false
 
 ### Bootloader
 d-i grub-installer/only_debian boolean true
-d-i grub-installer/bootdev string __DISK__
+d-i grub-installer/only_debian seen true
+__GRUB_WITH_OTHER_OS_DIRECTIVE__
+d-i grub-installer/bootdev string __GRUB_BOOTDEV__
+d-i grub-installer/bootdev seen true
+d-i grub-installer/force-efi-extra-removable boolean __FORCE_UEFI_INSTALL__
 
 ### Finish
 d-i finish-install/reboot_in_progress note
@@ -573,9 +730,62 @@ d-i finish-install/reboot_in_progress note
 ### Network console
 d-i network-console/password password __INSTALLER_PASSWORD__
 d-i network-console/password-again password __INSTALLER_PASSWORD__
+d-i network-console/start note
+
+### Early command: preload crypto modules and seed entropy
+# On VPS/KVM hosts the kernel entropy pool is nearly empty at installer start.
+# cryptsetup luksFormat reads from /dev/random and will block at ~47% of the
+# partitioner progress bar if entropy is insufficient. Feeding /dev/urandom into
+# /dev/random and loading crypto modules here prevents that stall.
+# Debian Installer can reload the embedded preseed more than once, so guard this
+# block to keep it idempotent and avoid duplicate log lines on the console.
+# Best-effort pre-cleanup with busybox-only tools (runs before anna loads udebs).
+# Primary purpose: load crypto modules, seed entropy, zero disk/partition headers,
+# and apply bootstrap-base fstab workaround.
+# Tools like wipefs/parted/partprobe/vgchange/dmsetup are NOT available here;
+# the authoritative disk cleanup is done later in partman/early_command.
+d-i preseed/early_command string \
+  if [ ! -e /var/run/reinstall-debian-early.done ]; then \
+    touch /var/run/reinstall-debian-early.done; \
+    modprobe dm-mod 2>/dev/null || true; \
+    modprobe dm-crypt 2>/dev/null || true; \
+    modprobe aes 2>/dev/null || true; \
+    modprobe xts 2>/dev/null || true; \
+    dd if=/dev/urandom of=/dev/random bs=512 count=8 2>/dev/null || true; \
+    disk="__DISK__"; \
+    if [ -b "$disk" ]; then \
+      echo "[d-i] preseed/early: zeroing disk headers on $disk" > /dev/tty0 2>/dev/null || true; \
+      for part in "${disk}"[0-9]*; do \
+        [ -b "$part" ] || continue; \
+        dd if=/dev/zero of="$part" bs=1M count=8 2>/dev/null || true; \
+      done; \
+      sectors="$(cat "/sys/class/block/__DISK_BASENAME__/size" 2>/dev/null || echo 0)"; \
+      if [ "${sectors:-0}" -gt 4096 ] 2>/dev/null; then \
+        dd if=/dev/zero of="$disk" bs=512 count=4096 conv=fsync 2>/dev/null || true; \
+        dd if=/dev/zero of="$disk" bs=512 seek=$((sectors - 4096)) count=4096 conv=fsync 2>/dev/null || true; \
+      fi; \
+      blockdev --rereadpt "$disk" 2>/dev/null || true; \
+      echo "[d-i] preseed/early: disk zeroing done" > /dev/tty0 2>/dev/null || true; \
+    fi; \
+    if [ "__APPLY_BOOTSTRAP_BASE_WORKAROUND__" = "true" ]; then \
+      mkdir -p /var/lib/base-installer; \
+      if [ -f /var/lib/dpkg/info/bootstrap-base.postinst ] && ! grep -q '/var/lib/base-installer/fstab.orig' /var/lib/dpkg/info/bootstrap-base.postinst; then \
+        sed -i \
+          -e 's#cp /target/etc/fstab /target/etc/fstab.orig#cp /target/etc/fstab /target/etc/fstab.orig; cp /target/etc/fstab /var/lib/base-installer/fstab.orig#' \
+          -e 's#mv /target/etc/fstab.orig /target/etc/fstab#if [ -e /target/etc/fstab.orig ]; then mv /target/etc/fstab.orig /target/etc/fstab; elif [ -e /var/lib/base-installer/fstab.orig ]; then cp /var/lib/base-installer/fstab.orig /target/etc/fstab; fi#' \
+          /var/lib/dpkg/info/bootstrap-base.postinst || true; \
+      fi; \
+      for dbfunc in /usr/share/debootstrap/functions /debootstrap/functions; do \
+        if [ -f "$dbfunc" ] && ! grep -q 'reinstall-debian-no-partial' "$dbfunc"; then \
+          sed -i 's#mkdir -p "$TARGET/var/cache/apt/archives/partial"#mkdir -p "$TARGET/var/cache/apt/archives"; rm -rf "$TARGET/var/cache/apt/archives/partial" 2>/dev/null || true # reinstall-debian-no-partial#' "$dbfunc" || true; \
+        fi; \
+      done; \
+    fi; \
+    echo "[d-i] preseed/early: crypto modules loaded, entropy seeded" > /dev/tty0 2>/dev/null || true; \
+  fi
 
 ### Late command
-d-i preseed/late_command string /bin/sh /late.sh "__PUBKEY_B64__" "__DROPBEAR_PORT__" "__IP_KERNEL_STATIC__" "eth0" "__IPV6_ADDR__" "__IPV6_PREFIX__" "__IPV6_GW__" "__HOSTNAME__" "__DISK__" "__NIC_MODULE__" "__IPV4_ADDR__" "__IPV4_MASK__" "__IPV4_GW__" "__DNS__"
+d-i preseed/late_command string /bin/sh /late.sh "__PUBKEY_B64__" "__DROPBEAR_PORT__" "__IP_KERNEL_STATIC__" "eth0" "__IPV6_ADDR__" "__IPV6_PREFIX__" "__IPV6_GW__" "__HOSTNAME__" "__DISK__" "__NIC_MODULE__" "__IPV4_ADDR__" "__IPV4_MASK__" "__IPV4_GW__" "__DNS__" "__HOST_UEFI__"
 EOF_PRESEED
 
   # Substitute tokens
@@ -584,27 +794,38 @@ EOF_PRESEED
   PUBKEY_B64="$(printf '%s' "$PUBKEY" | base64 | tr -d '\n')"
 
   sed -i \
-    -e "s|__DISK__|$DISK|g" \
-    -e "s|__IFACE__|$IFACE|g" \
-    -e "s|__MAC__|$MAC|g" \
-    -e "s|__HOSTNAME__|$NEW_HOSTNAME|g" \
-    -e "s|__MIRROR_PROTO__|$proto|g" \
-    -e "s|__MIRROR_HOST__|$host|g" \
-    -e "s|__MIRROR_PATH__|$path|g" \
-    -e "s|__DROPBEAR_PORT__|$DROPBEAR_PORT|g" \
-    -e "s|__INSTALLER_PASSWORD__|$INSTALLER_PASSWORD|g" \
-    -e "s|__ROOT_PASSWORD_HASH__|$ROOT_PASSWORD_HASH|g" \
-    -e "s|__IPV4_ADDR__|${IP4_ADDR:-}|g" \
-    -e "s|__IPV4_MASK__|${IP4_MASK:-}|g" \
-    -e "s|__IPV4_GW__|${GW4:-}|g" \
-    -e "s|__DNS__|$DNS|g" \
-    -e "s|__LUKS_PASSPHRASE__|$LUKS_PASSPHRASE|g" \
-    -e "s|__PUBKEY_B64__|$PUBKEY_B64|g" \
-    -e "s|__IP_KERNEL_STATIC__|$KERNEL_IP_STATIC|g" \
-    -e "s|__NIC_MODULE__|$NIC_MODULE|g" \
-    -e "s|__IPV6_ADDR__|${IP6_ADDR:-}|g" \
-    -e "s|__IPV6_PREFIX__|${IP6_PREFIX:-}|g" \
-    -e "s|__IPV6_GW__|${GW6:-}|g" \
+    -e "s|__DISK__|$(escape_sed_replacement "$DISK")|g" \
+    -e "s|__DISK_BASENAME__|$(escape_sed_replacement "$disk_basename")|g" \
+    -e "s|__IFACE__|$(escape_sed_replacement "$IFACE")|g" \
+    -e "s|__MAC__|$(escape_sed_replacement "$MAC")|g" \
+    -e "s|__HOSTNAME__|$(escape_sed_replacement "$NEW_HOSTNAME")|g" \
+    -e "s|__MIRROR_PROTO__|$(escape_sed_replacement "$proto")|g" \
+    -e "s|__MIRROR_HOST__|$(escape_sed_replacement "$host")|g" \
+    -e "s|__MIRROR_PATH__|$(escape_sed_replacement "$path")|g" \
+    -e "s|__DROPBEAR_PORT__|$(escape_sed_replacement "$DROPBEAR_PORT")|g" \
+    -e "s|__INSTALLER_PASSWORD__|$(escape_sed_replacement "$INSTALLER_PASSWORD")|g" \
+    -e "s|__ROOT_PASSWORD_HASH__|$(escape_sed_replacement "$ROOT_PASSWORD_HASH")|g" \
+    -e "s|__IPV4_ADDR__|$(escape_sed_replacement "${IP4_ADDR:-}")|g" \
+    -e "s|__IPV4_MASK__|$(escape_sed_replacement "${IP4_MASK:-}")|g" \
+    -e "s|__IPV4_GW__|$(escape_sed_replacement "${GW4:-}")|g" \
+    -e "s|__DNS__|$(escape_sed_replacement "$DNS")|g" \
+    -e "s|__LUKS_PASSPHRASE__|$(escape_sed_replacement "$LUKS_PASSPHRASE")|g" \
+    -e "s|__PUBKEY_B64__|$(escape_sed_replacement "$PUBKEY_B64")|g" \
+    -e "s|__IP_KERNEL_STATIC__|$(escape_sed_replacement "$KERNEL_IP_STATIC")|g" \
+    -e "s|__NIC_MODULE__|$(escape_sed_replacement "$NIC_MODULE")|g" \
+    -e "s|__IPV6_ADDR__|$(escape_sed_replacement "${IP6_ADDR:-}")|g" \
+    -e "s|__IPV6_PREFIX__|$(escape_sed_replacement "${IP6_PREFIX:-}")|g" \
+    -e "s|__IPV6_GW__|$(escape_sed_replacement "${GW6:-}")|g" \
+    -e "s|__ANNA_MODULES__|$(escape_sed_replacement "$ANNA_MODULES")|g" \
+    -e "s|__BOOTLOADER_PACKAGE__|$(escape_sed_replacement "$BOOTLOADER_PACKAGE")|g" \
+    -e "s|__PARTMAN_CHOOSE_RECIPE_DIRECTIVE__|$(escape_sed_replacement "$PARTMAN_CHOOSE_RECIPE_DIRECTIVE")|g" \
+    -e "s|__PARTMAN_EXPERT_RECIPE_DIRECTIVE__|$(escape_sed_replacement "$PARTMAN_EXPERT_RECIPE_DIRECTIVE")|g" \
+    -e "s|__PARTMAN_EARLY_COMMAND_DIRECTIVE__|$(escape_sed_replacement "$PARTMAN_EARLY_COMMAND_DIRECTIVE")|g" \
+    -e "s|__GRUB_WITH_OTHER_OS_DIRECTIVE__|$(escape_sed_replacement "$GRUB_WITH_OTHER_OS_DIRECTIVE")|g" \
+    -e "s|__APPLY_BOOTSTRAP_BASE_WORKAROUND__|$(escape_sed_replacement "$APPLY_BOOTSTRAP_BASE_WORKAROUND")|g" \
+    -e "s|__FORCE_UEFI_INSTALL__|$(escape_sed_replacement "$FORCE_UEFI_INSTALL")|g" \
+    -e "s|__GRUB_BOOTDEV__|$(escape_sed_replacement "$GRUB_BOOTDEV")|g" \
+    -e "s|__HOST_UEFI__|$(escape_sed_replacement "$HOST_UEFI")|g" \
     "$PRESEED_PATH"
 
   info "Preseed generation completed successfully"
@@ -639,8 +860,14 @@ IPV4_ADDR_TGT="${11:-}"
 IPV4_MASK_TGT="${12:-}"
 IPV4_GW_TGT="${13:-}"
 DNS_TGT="${14:-}"
+HOST_UEFI_INSTALL="${15:-false}"
 
-in-target /usr/bin/hostnamectl set-hostname "$HOSTNAME_TGT" || true
+printf '%s\n' "$HOSTNAME_TGT" > /target/etc/hostname
+if grep -q '^127\.0\.1\.1[[:space:]]' /target/etc/hosts 2>/dev/null; then
+  sed -i "s/^127\\.0\\.1\\.1[[:space:]].*/127.0.1.1\t$HOSTNAME_TGT/" /target/etc/hosts || true
+else
+  printf '127.0.1.1\t%s\n' "$HOSTNAME_TGT" >> /target/etc/hosts
+fi
 
 mkdir -p /target/root/.ssh /target/etc/dropbear-initramfs /target/etc/dropbear/initramfs
 printf '%s' "$PUBKEY_B64" | base64 -d > /target/root/.ssh/authorized_keys
@@ -649,13 +876,20 @@ printf '%s' "$PUBKEY_B64" | base64 -d > /target/etc/dropbear-initramfs/authorize
 printf '\n' >> /target/etc/dropbear-initramfs/authorized_keys
 printf '%s' "$PUBKEY_B64" | base64 -d > /target/etc/dropbear/initramfs/authorized_keys
 printf '\n' >> /target/etc/dropbear/initramfs/authorized_keys
+sed -i 's/\r$//' /target/root/.ssh/authorized_keys /target/etc/dropbear-initramfs/authorized_keys /target/etc/dropbear/initramfs/authorized_keys || true
+sed -i '/^[[:space:]]*$/d' /target/root/.ssh/authorized_keys /target/etc/dropbear-initramfs/authorized_keys /target/etc/dropbear/initramfs/authorized_keys || true
 chmod 600 /target/root/.ssh/authorized_keys /target/etc/dropbear-initramfs/authorized_keys /target/etc/dropbear/initramfs/authorized_keys
 
+# Debian 12 dropbear-initramfs disables password authentication by design,
+# so login remains public-key only even if -s is not specified.
+# Keep -s explicitly to make key-only behavior clear and intentional.
+# -j disables local port forwarding, -k disables remote port forwarding,
+# and -I 600 sets idle timeout to 600s.
 cat > /target/etc/dropbear-initramfs/config <<EOF_DB
-DROPBEAR_OPTIONS="-p $DROPBEAR_PORT -s -j -k -I 600"
+DROPBEAR_OPTIONS="-p $DROPBEAR_PORT -j -k -I 600 -s"
 EOF_DB
 cat > /target/etc/dropbear/initramfs/dropbear.conf <<EOF_DB2
-DROPBEAR_OPTIONS="-p $DROPBEAR_PORT -s -j -k -I 600"
+DROPBEAR_OPTIONS="-p $DROPBEAR_PORT -j -k -I 600 -s"
 EOF_DB2
 
 # Ensure early networking via GRUB cmdline using a grub.d override file (avoids sed quoting issues)
@@ -754,13 +988,78 @@ else
   echo "iface eth0 inet6 auto" >> /target/etc/network/interfaces.d/eth0
 fi
 
+# Rebuild the final fstab explicitly from the target mounts. On this VPS the
+# installer sometimes leaves /etc/fstab as "UNCONFIGURED FSTAB FOR BASE SYSTEM".
+# If that happens, systemd never remounts / read-write and the installed system
+# comes up permanently read-only.
+mount_source_for() {
+  awk -v tgt="$1" '$2 == tgt { print $1; exit }' /proc/mounts
+}
+
+TARGET_ROOT_SRC="$(mount_source_for /target)"
+TARGET_BOOT_SRC="$(mount_source_for /target/boot)"
+TARGET_EFI_SRC="$(mount_source_for /target/boot/efi)"
+
+ROOT_UUID="$(blkid -s UUID -o value "$TARGET_ROOT_SRC" 2>/dev/null || true)"
+ROOT_TYPE="$(blkid -s TYPE -o value "$TARGET_ROOT_SRC" 2>/dev/null || echo ext4)"
+BOOT_UUID="$(blkid -s UUID -o value "$TARGET_BOOT_SRC" 2>/dev/null || true)"
+BOOT_TYPE="$(blkid -s TYPE -o value "$TARGET_BOOT_SRC" 2>/dev/null || echo ext2)"
+EFI_UUID="$(blkid -s UUID -o value "$TARGET_EFI_SRC" 2>/dev/null || true)"
+EFI_TYPE="$(blkid -s TYPE -o value "$TARGET_EFI_SRC" 2>/dev/null || echo vfat)"
+
+SWAP_SRC=""
+for cand in /dev/mapper/* /dev/vg0/*; do
+  [ -e "$cand" ] || continue
+  [ "$cand" = "$TARGET_ROOT_SRC" ] && continue
+  if [ "$(blkid -s TYPE -o value "$cand" 2>/dev/null || true)" = "swap" ]; then
+    SWAP_SRC="$cand"
+    break
+  fi
+done
+SWAP_UUID="$(blkid -s UUID -o value "$SWAP_SRC" 2>/dev/null || true)"
+
+if [ -n "$ROOT_UUID" ]; then
+  cp /target/etc/fstab /target/etc/fstab.reinstall-debian.bak 2>/dev/null || true
+  {
+    echo '# /etc/fstab: static file system information.'
+    echo '# Generated by reinstall-debian late_command.'
+    printf 'UUID=%s / %s defaults,errors=remount-ro 0 1\n' "$ROOT_UUID" "$ROOT_TYPE"
+    if [ -n "$BOOT_UUID" ] && [ "$TARGET_BOOT_SRC" != "$TARGET_ROOT_SRC" ]; then
+      printf 'UUID=%s /boot %s defaults 0 2\n' "$BOOT_UUID" "$BOOT_TYPE"
+    fi
+    if [ -n "$EFI_UUID" ]; then
+      printf 'UUID=%s /boot/efi %s umask=0077 0 1\n' "$EFI_UUID" "$EFI_TYPE"
+    fi
+    if [ -n "$SWAP_UUID" ]; then
+      printf 'UUID=%s none swap sw 0 0\n' "$SWAP_UUID"
+    fi
+  } > /target/etc/fstab
+else
+  echo '[late.sh] WARNING: failed to determine target root UUID; leaving existing fstab in place' >> /target/root/install.log
+fi
+
+mkdir -p /target/tmp /target/var/lib/apt/lists/partial /target/var/lib/apt/lists/auxfiles
+chmod 1777 /target/tmp || true
+
 # Ensure initramfs dropbear tears down networking before pivot
 sed -i 's/^#\?IFDOWN=.*/IFDOWN='"'"'*'"'"'/' /target/etc/dropbear/initramfs/dropbear.conf || \
   echo "IFDOWN='*'" >> /target/etc/dropbear/initramfs/dropbear.conf
 
 in-target update-initramfs -u || true
-in-target grub-install "$DISK_DEVICE" || true
+# Reinstall/update bootloader (best-effort). Debian Installer normally installs GRUB itself.
+# In UEFI installs, force EFI install to ESP/removable path to avoid provider NVRAM quirks.
+# In BIOS installs, install to the disk MBR.
+if [ "$HOST_UEFI_INSTALL" = "true" ]; then
+  in-target apt-get install -y --no-install-recommends grub-efi-amd64 efibootmgr >/dev/null 2>&1 || true
+  in-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --recheck --removable || true
+else
+  in-target apt-get install -y --no-install-recommends grub-pc >/dev/null 2>&1 || true
+  in-target grub-install "$DISK_DEVICE" || true
+fi
 in-target update-grub || true
+
+# Save installer logs to target system for post-install debugging
+cp /var/log/syslog /target/root/installer-syslog 2>/dev/null || true
 
 exit 0
 EOF_LATE
@@ -792,17 +1091,15 @@ configure_grub() {
     error "Could not detect boot partition"
     exit 1
   fi
-  local BOOT_PART_NUM
-  if [[ "$BOOT_PART" =~ [0-9]+$ ]]; then
-    BOOT_PART_NUM="${BOOT_PART##*[^0-9]}"
-  else
-    error "Could not extract partition number from $BOOT_PART"
+  local BOOT_UUID
+  BOOT_UUID="$(blkid -s UUID -o value "$BOOT_PART" 2>/dev/null || true)"
+  if [[ -z "${BOOT_UUID:-}" ]]; then
+    error "Could not determine filesystem UUID for $BOOT_PART"
     exit 1
   fi
-  local GRUB_BOOT_DEV="(hd0,${BOOT_PART_NUM})"
 
   info "Detected boot partition: $BOOT_PART"
-  info "Using GRUB device: $GRUB_BOOT_DEV"
+  info "Using boot filesystem UUID for GRUB search: $BOOT_UUID"
 
   cat >/etc/grub.d/40_debian_installer <<EOF_GRUB
 #!/bin/sh
@@ -811,32 +1108,35 @@ cat <<GRUB_EOF
 menuentry '$GRUB_LABEL' {
     insmod part_gpt
     insmod part_msdos
-    insmod linux
+  insmod ext2
+  insmod search_fs_uuid
+  set gfxpayload=text
 
-    set root='$GRUB_BOOT_DEV'
+  search --no-floppy --fs-uuid --set=root $BOOT_UUID
 
     echo "Loading Debian installer via netboot (direct kernel boot) ..."
-    echo "Boot device: $GRUB_BOOT_DEV"
+    echo "Boot fs UUID: $BOOT_UUID"
 
     if [ ! -f ${GRUB_KERNEL_PATH} ]; then
-        echo "Error: Kernel file not found at ${GRUB_KERNEL_PATH}"
+      echo "Error: Kernel file not found at ${GRUB_KERNEL_PATH}"
         sleep 5
         return
     fi
     if [ ! -f ${GRUB_INITRD_PATH} ]; then
-        echo "Error: Initrd file not found at ${GRUB_INITRD_PATH}"
+      echo "Error: Initrd file not found at ${GRUB_INITRD_PATH}"
         sleep 5
         return
     fi
 
     echo "Files verified, loading kernel..."
-    echo "Console: tty0 (simplified for TUI visibility)"
+    echo "Console: text mode with DRM/framebuffer disabled for stable VNC/TUI output"
 
     linux ${GRUB_KERNEL_PATH} auto=true priority=critical vga=normal nomodeset nofb video=off \
       modprobe.blacklist=cirrus,bochs_drm,qxl,drm,drm_kms_helper,vga16fb,vesafb,vfb,uvesafb \
-      console=tty0 ipv6.disable=0 preseed/file=/preseed.cfg preseed/initrd=true \
+      ${CONSOLE_ARGS} ipv6.disable=0 preseed/file=/preseed.cfg preseed/initrd=true \
       preseed/locale=en_US.UTF-8 DEBIAN_FRONTEND=text netcfg/dhcp_timeout=10 \
-      netcfg/choose_interface=auto netcfg/disable_dhcp=true dropbear_rsa_fingerprint_prompt=no net.ifnames=0 biosdevname=0
+      netcfg/choose_interface=auto netcfg/disable_dhcp=true \
+      dropbear_rsa_fingerprint_prompt=no net.ifnames=0 biosdevname=0
     initrd ${GRUB_INITRD_PATH}
 }
 GRUB_EOF
@@ -929,13 +1229,14 @@ EONOTE
 main() {
   echo
   echo "========================================"
-  echo "Debian 12 LUKS+LVM Installer (BIOS)"
+  echo "Debian 12 LUKS+LVM Installer (BIOS/UEFI)"
   echo "========================================"
   echo
 
   check_requirements
   load_config
   validate_config
+  check_and_select_mirror
   display_config_summary
   
   cleanup_previous

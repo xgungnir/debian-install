@@ -2,7 +2,7 @@
 Bash-based Debian 12 installation script with disk encryption.
 
 ### Limitations
-- **BIOS/Legacy only**: This targets legacy BIOS (grub-pc). **UEFI is not supported** and the script will abort on UEFI systems.
+- **Boot mode support**: Supports both **UEFI (GRUB EFI)** and **BIOS/Legacy (grub-pc)** preparation hosts.
 - **Run on Debian/Ubuntu hosts**: Designed and lightly tested on **Debian 10+** and **Ubuntu 22.04+** as the preparation host. Other releases may work but are not guaranteed.
 - **Destructive install**: The Debian Installer recipe uses full‑disk guided crypto (atomic). It **will erase the target disk** selected by the script’s detection logic.
 - **Single disk, no RAID**: LUKS → LVM (`vg0`) → `root` (ext4). No RAID, no multiple disks.
@@ -53,9 +53,7 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null installer@<SERVE
 3) Early‑boot unlock (dropbear in initramfs)
 - On subsequent boots of the freshly installed system, unlock LUKS remotely via your SSH key on the configured port (`dropbear_port` in YAML). User is `root`.
 ```bash
-ssh -p <DROPBEAR_PORT> -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@<SERVER_IPV4>
-# Or run below if you disabled password login
-# ssh -i <YOUR_PRIVATE_KEY_PATH> -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p <DROPBEAR_PORT> root@<SERVER_IPV4>
+ssh -i <YOUR_PRIVATE_KEY_PATH> -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p <DROPBEAR_PORT> root@<SERVER_IPV4>
 
 # then run below and enter your LUKS passphrase:
 cryptroot-unlock
