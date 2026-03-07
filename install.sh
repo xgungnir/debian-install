@@ -892,6 +892,17 @@ cat > /target/etc/dropbear/initramfs/dropbear.conf <<EOF_DB2
 DROPBEAR_OPTIONS="-p $DROPBEAR_PORT -j -k -I 600 -s"
 EOF_DB2
 
+# Debian 12 OpenSSH defaults effectively block root password login unless
+# PermitRootLogin is explicitly enabled. We set it here so the installed
+# system matches the preseeded root password expectation, while initramfs
+# dropbear remains key-only.
+mkdir -p /target/etc/ssh/sshd_config.d
+cat > /target/etc/ssh/sshd_config.d/90-reinstall-debian-root-login.conf <<'EOF_SSHD'
+PermitRootLogin yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+EOF_SSHD
+
 # Ensure early networking via GRUB cmdline using a grub.d override file (avoids sed quoting issues)
 mkdir -p /target/etc/default/grub.d
 printf 'GRUB_CMDLINE_LINUX_DEFAULT="quiet %s net.ifnames=0 biosdevname=0"\n' "$IP_KERNEL" > /target/etc/default/grub.d/80-installer-ip.cfg
@@ -1091,15 +1102,63 @@ configure_grub() {
     error "Could not detect boot partition"
     exit 1
   fi
+  local BOOT_PART_NUM=""
+  local GRUB_BOOT_DEV=""
+  if [[ "$BOOT_PART" =~ [0-9]+$ ]]; then
+    BOOT_PART_NUM="${BOOT_PART##*[^0-9]}"
+    GRUB_BOOT_DEV="(hd0,${BOOT_PART_NUM})"
+  fi
   local BOOT_UUID
   BOOT_UUID="$(blkid -s UUID -o value "$BOOT_PART" 2>/dev/null || true)"
   if [[ -z "${BOOT_UUID:-}" ]]; then
-    error "Could not determine filesystem UUID for $BOOT_PART"
+    warn "Could not determine filesystem UUID for $BOOT_PART; will rely on GRUB device fallback"
+  fi
+  local BOOT_FSTYPE=""
+  local BOOT_FS_MODULE=""
+  local GRUB_BOOT_FS_MODULE_LINE=""
+  local GRUB_ROOT_SELECTION_BLOCK=""
+  BOOT_FSTYPE="$(blkid -s TYPE -o value "$BOOT_PART" 2>/dev/null || true)"
+  case "$BOOT_FSTYPE" in
+    ext2|ext3|ext4) BOOT_FS_MODULE="ext2" ;;
+    xfs) BOOT_FS_MODULE="xfs" ;;
+    btrfs) BOOT_FS_MODULE="btrfs" ;;
+    vfat|fat|msdos) BOOT_FS_MODULE="fat" ;;
+    f2fs) BOOT_FS_MODULE="f2fs" ;;
+  esac
+  [[ -n "$BOOT_FS_MODULE" ]] && GRUB_BOOT_FS_MODULE_LINE="    insmod $BOOT_FS_MODULE"
+
+  if [[ -z "${BOOT_UUID:-}" && -z "${GRUB_BOOT_DEV:-}" ]]; then
+    error "Could not determine either filesystem UUID or GRUB device for $BOOT_PART"
     exit 1
   fi
 
+  if [[ -n "$BOOT_UUID" && -n "$GRUB_BOOT_DEV" ]]; then
+    GRUB_ROOT_SELECTION_BLOCK=$(cat <<EOF
+    if search --no-floppy --fs-uuid --set=root $BOOT_UUID; then
+        echo "Boot fs UUID: $BOOT_UUID"
+    else
+        set root='$GRUB_BOOT_DEV'
+        echo "UUID search failed, fallback boot device: $GRUB_BOOT_DEV"
+    fi
+EOF
+)
+  elif [[ -n "$BOOT_UUID" ]]; then
+    GRUB_ROOT_SELECTION_BLOCK=$(cat <<EOF
+    search --no-floppy --fs-uuid --set=root $BOOT_UUID
+    echo "Boot fs UUID: $BOOT_UUID"
+EOF
+)
+  else
+    GRUB_ROOT_SELECTION_BLOCK=$(cat <<EOF
+    set root='$GRUB_BOOT_DEV'
+    echo "Boot device: $GRUB_BOOT_DEV"
+EOF
+)
+  fi
+
   info "Detected boot partition: $BOOT_PART"
-  info "Using boot filesystem UUID for GRUB search: $BOOT_UUID"
+  [[ -n "$BOOT_UUID" ]] && info "Using boot filesystem UUID for GRUB search: $BOOT_UUID"
+  [[ -n "$GRUB_BOOT_DEV" ]] && info "Using GRUB device fallback: $GRUB_BOOT_DEV"
 
   cat >/etc/grub.d/40_debian_installer <<EOF_GRUB
 #!/bin/sh
@@ -1108,14 +1167,13 @@ cat <<GRUB_EOF
 menuentry '$GRUB_LABEL' {
     insmod part_gpt
     insmod part_msdos
-  insmod ext2
-  insmod search_fs_uuid
-  set gfxpayload=text
+${GRUB_BOOT_FS_MODULE_LINE}
+    insmod search_fs_uuid
+    set gfxpayload=text
 
-  search --no-floppy --fs-uuid --set=root $BOOT_UUID
+${GRUB_ROOT_SELECTION_BLOCK}
 
     echo "Loading Debian installer via netboot (direct kernel boot) ..."
-    echo "Boot fs UUID: $BOOT_UUID"
 
     if [ ! -f ${GRUB_KERNEL_PATH} ]; then
       echo "Error: Kernel file not found at ${GRUB_KERNEL_PATH}"

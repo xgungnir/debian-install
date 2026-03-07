@@ -1,72 +1,66 @@
 # Debian Installation Script
-Bash-based Debian 12 installation script with disk encryption.
+Bash-based Debian 12 reinstall script with LUKS encryption.
 
 ### Limitations
-- **Boot mode support**: Supports both **UEFI (GRUB EFI)** and **BIOS/Legacy (grub-pc)** preparation hosts.
-- **Run on Debian/Ubuntu hosts**: Designed and lightly tested on **Debian 10+** and **Ubuntu 22.04+** as the preparation host. Other releases may work but are not guaranteed.
-- **Destructive install**: The Debian Installer recipe uses full‑disk guided crypto (atomic). It **will erase the target disk** selected by the script’s detection logic.
-- **Single disk, no RAID**: LUKS → LVM (`vg0`) → `root` (ext4). No RAID, no multiple disks.
-- **Static IPv4, eth0 naming**: The installer and target use static IPv4 detected from the current system, and force classic interface naming (`eth0`). IPv6 is configured if detected; `/128` is coerced to `/64`.
-- **Network assumptions**: Requires outbound HTTP to your Debian mirror and SSH reachability from your workstation. Some cloud/VPS firewalls may block the installer or initramfs SSH.
-- **Not widely tested**: Only tested on a small set of VPS/KVM guests. Hardware diversity, exotic NICs, or atypical storage layouts may require adjustments.
+- **Boot mode support**: Supports both **UEFI** and **BIOS/Legacy** targets.
+- **Run on Debian/Ubuntu hosts**: Intended to be prepared from an existing Debian/Ubuntu system.
+- **Destructive install**: The installer uses whole-disk guided crypto and **erases the detected target disk**.
+- **Single disk, no RAID**: Layout is LUKS → LVM (`vg0`) → `root` (ext4).
+- **Static networking**: IPv4 is detected from the current system and interface naming is forced to `eth0`. IPv6 is configured when detected; `/128` is normalized to `/64`.
+- **Network assumptions**: Requires outbound access to the configured Debian mirror and inbound SSH access for installer and unlock stages.
 
 ### Purpose and how it works
-- **Goal**: Reinstall the current machine into **Debian 12 (bookworm)** with **LUKS‑encrypted disk** and **LVM (ext4 root)**, booting in legacy BIOS, with remote control at both installer and early‑boot stages.
+- **Goal**: Reinstall the current machine to **Debian 12 (bookworm)** with **LUKS + LVM + ext4 root**, while keeping remote access during install and early boot.
 - **How**:
-  - Reads settings from a YAML config (`install.yaml`).
-  - Downloads official Debian netboot kernel/initrd.
-  - Generates a preseed with your static networking, mirror, root password hash, and LUKS passphrase.
-  - Repackages initrd to embed `preseed.cfg` and a `late.sh` that configures SSH keys, dropbear‑initramfs, networking, and GRUB defaults on the target.
-  - Adds a GRUB menuentry for the installer and attempts a one‑time boot into it.
-- **Result**: After rebooting into the installer, the system performs a guided encrypted install. The final system boots with **dropbear in initramfs** to allow **remote LUKS unlock** via your SSH key; then it continues to full userspace with OpenSSH for normal access.
+	- Reads settings from `install.yaml`.
+	- Downloads the official Debian netboot kernel and initrd.
+	- Generates a preseed with network, mirror, root password hash, and LUKS passphrase.
+	- Repackages the initrd with `preseed.cfg` and `late.sh`.
+	- Adds a one-time GRUB entry for the installer.
+- **Result**: After reboot, Debian Installer runs mostly unattended. The installed system provides **key-only** initramfs unlock via dropbear and normal OpenSSH access after boot.
 
 ### Disclaimer
 - **What is protected**
-  - Encrypted main disk (LUKS on the primary data partition): user data, logs, and the root filesystem are encrypted at rest.
-  - Password‑protected unlock: without your passphrase/key, offline access to the block device yields only ciphertext.
-  - Protects against: passive disk harvesting and offline forensic analysis of your VM image.
+	- The root filesystem and user data are encrypted at rest.
+	- Offline access to the encrypted disk requires the LUKS passphrase.
 - **What is still exposed**
-  - **Unencrypted `/boot`**: Kernel, initramfs, and bootloader are in plaintext. A malicious or compromised provider could replace them to capture your LUKS passphrase at boot (“evil‑maid” at the cloud‑provider level).
-  - **Live system and memory**: After unlocking, everything in RAM and the running system is observable/controllable by a hostile hypervisor/provider.
-  - **Metadata/traffic**: Providers observe traffic patterns, DNS, and any plaintext traffic unless you tunnel it.
+	- **Unencrypted `/boot`**: kernel, initramfs, and bootloader are not encrypted.
+	- **Live system and memory**: a hostile provider or hypervisor can still inspect or tamper with a running system.
+	- **Metadata/traffic**: network metadata remains visible unless you add your own tunneling.
 - **Bottom line**
-  - Your data at rest is protected from casual or offline access.
-  - It does **not** protect against bootloader/kernel tampering or live memory inspection — both are in scope for a hostile provider.
-  - If your adversary is powerful/motivated (provider/authorities), assume they can tamper at boot or runtime.
+	- This protects data at rest.
+	- It does **not** protect against boot-chain tampering or runtime inspection by a hostile provider.
 
 ### SSH commands for each stage
 1) Preparation (on the existing system)
-- Create your config by copying `install.sample.yaml` to `install.yaml` and filling your own config fields.
-- Run as root on your current Debian/Ubuntu host:
+- Create your config by copying `install.sample.yaml` to `install.yaml` and filling in your values.
+- Run as root on the current system:
 ```bash
 ./install.sh install.yaml
 ```
-- The script summarizes config and asks for confirmation, then writes GRUB entry and prepares the installer kernel/initrd.
 
-2) Debian Installer (network‑console over SSH)
-- After reboot, connect to the Debian Installer via SSH. The user is `installer`, password is `installer_password` from your YAML. Default port is 22.
+2) Debian Installer (network-console over SSH)
+- After reboot, connect to Debian Installer as `installer` using `installer_password` from `install.yaml`:
 ```bash
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null installer@<SERVER_IPV4>
 ```
-- Follow any prompts; most steps are preseeded and should continue automatically.
 
-3) Early‑boot unlock (dropbear in initramfs)
-- On subsequent boots of the freshly installed system, unlock LUKS remotely via your SSH key on the configured port (`dropbear_port` in YAML). User is `root`.
+3) Early-boot unlock (dropbear in initramfs)
+- Connect as `root` on `dropbear_port` using your SSH key, then run `cryptroot-unlock`:
 ```bash
 ssh -i <YOUR_PRIVATE_KEY_PATH> -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p <DROPBEAR_PORT> root@<SERVER_IPV4>
 
-# then run below and enter your LUKS passphrase:
+# then run:
 cryptroot-unlock
 ```
-- After unlocking, the system continues booting to full userspace.
+- **Note**: initramfs dropbear is intentionally **key-only**. Password login is not enabled at this stage.
 
 4) Normal login (after boot completes)
-- Use your SSH public key (installed to `/root/.ssh/authorized_keys`) for SSH auth or the configured root password hash.
+- After the system finishes booting, OpenSSH allows root login by **public key** or **password**:
 ```bash
-# Private key auth
+# Public key auth
 ssh -i <YOUR_PRIVATE_KEY_PATH> -o IdentitiesOnly=yes root@<SERVER_IPV4>
-# Password login
+
+# Password auth
 ssh root@<SERVER_IPV4>
 ```
-Tips:
-- If your provider changes networking on reboot, you may need to adjust firewall/security‑group rules to allow SSH to port 22 (installer) and your `dropbear_port` (early boot).
